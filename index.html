@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0f172a">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="WMS Labels">
-  <title>WMS Location Label Builder (v2.1)</title>
+  <title>WMS Location Label Builder (v2.2)</title>
   <link rel="manifest" href="./manifest.json">
   <link rel="stylesheet" href="./styles.css">
   <style id="dynamic-print-style"></style>
@@ -19,12 +19,12 @@
     <header class="app-header">
       <div class="header-title-group">
         <h1>WMS Location Label Builder</h1>
-        <span id="version-badge" class="version-badge">v2.1</span>
+        <span id="version-badge" class="version-badge">v2.2</span>
         <span class="header-badge">100% Offline Ready</span>
         <span id="embed-badge" class="embed-badge">Google Sites / Embed Print Mode</span>
       </div>
       <div class="header-actions">
-        <button type="button" class="header-btn" onclick="openSetupModal()">⚙️ Warehouse Setup</button>
+        <button type="button" class="header-btn" onclick="openSetupModal()">⚙️ Setup &amp; Backup</button>
       </div>
     </header>
 
@@ -43,7 +43,7 @@
             <button type="button" id="tab-btn-paste" class="mode-tab-btn" onclick="switchBuilderTab('paste')">📋 Paste / CSV</button>
           </div>
 
-          <!-- TAB 1: Single Tap-to-Build & Editable Input -->
+          <!-- TAB 1: Single Tap-to-Build, Editable Input & Offline QR Scanner -->
           <div id="tab-pane-single" class="tab-pane active">
             <div class="wms-builder">
               <div class="editable-code-wrap">
@@ -56,6 +56,10 @@
                   oninput="handleDirectCodeInput(this.value)"
                   onkeydown="if (event.key === 'Enter') { event.preventDefault(); saveToHistory(); }"
                 >
+                <button type="button" class="scan-inline-btn" title="Scan existing QR to load or queue reprint" onclick="openScannerModal()">📷 Scan</button>
+              </div>
+              <div class="code-status-bar">
+                <span id="dup-guard-badge" class="dup-badge">✓ Already in Saved Locations</span>
               </div>
 
               <div class="builder-label">Floor</div>
@@ -110,6 +114,14 @@
                     <button type="button" id="parity-all" class="parity-btn active" onclick="setRackParity('all')">All Racks</button>
                     <button type="button" id="parity-odd" class="parity-btn" onclick="setRackParity('odd')">Odd Only</button>
                     <button type="button" id="parity-even" class="parity-btn" onclick="setRackParity('even')">Even Only</button>
+                  </div>
+                </div>
+
+                <div class="range-row single-field">
+                  <label>Print Order</label>
+                  <div class="order-group" role="group" aria-label="Walk order sorting">
+                    <button type="button" id="order-rack" class="parity-btn active" onclick="setBulkOrder('rack')">By Rack (Bay)</button>
+                    <button type="button" id="order-level" class="parity-btn" onclick="setBulkOrder('level')">By Level (Walk)</button>
                   </div>
                 </div>
 
@@ -201,13 +213,20 @@
 
       <!-- RIGHT COLUMN: Live Sticker Preview, Print Settings & Saved Locations Log -->
       <div class="col-right">
-        <div class="panel">
+        <div class="panel" id="preview-panel">
           <h2>2. Sticker Preview &amp; Print</h2>
+
+          <!-- Named Label Profiles -->
+          <div class="profile-bar">
+            <select id="profile-select" aria-label="Label profiles" onchange="applySelectedProfile()"></select>
+            <button type="button" class="profile-mini-btn" title="Save current settings as a profile" onclick="openSaveProfileModal()">💾 Save</button>
+            <button type="button" id="btn-delete-profile" class="profile-mini-btn" title="Delete selected custom profile" onclick="deleteSelectedProfile()" disabled>🗑️</button>
+          </div>
 
           <div class="form-group">
             <label class="section-label">Printer Mode &amp; Label Size</label>
             <div class="print-mode-row">
-              <button type="button" id="mode-a4-btn" class="preset-btn active" onclick="setPrintMode('a4')">📄 A4 Sheet Grid</button>
+              <button type="button" id="mode-a4-btn" class="preset-btn active" onclick="setPrintMode('a4')">📄 Sheet Grid</button>
               <button type="button" id="mode-thermal-btn" class="preset-btn" onclick="setPrintMode('thermal')">🏷️ Thermal Roll (1/page)</button>
             </div>
 
@@ -245,7 +264,7 @@
                   <input type="number" id="custom-h" class="num-input" min="14" max="140" step="1" value="25" oninput="handleCustomDimsChange()">
                 </div>
                 <div class="dim-field" id="custom-cols-wrap">
-                  <label for="custom-cols">A4 Cols</label>
+                  <label for="custom-cols">Cols</label>
                   <input type="number" id="custom-cols" class="num-input" min="1" max="4" step="1" value="1" oninput="handleCustomDimsChange()">
                 </div>
                 <div class="dim-field" id="custom-gap-wrap">
@@ -254,6 +273,37 @@
                 </div>
               </div>
             </div>
+
+            <!-- Sheet Calibration & Skip Slots Drawer -->
+            <details id="calibration-details" class="calibration-details">
+              <summary>
+                <span>📐 Sheet Calibration &amp; Skip Used Slots</span>
+                <span id="calib-summary-pill" class="calib-summary-pill">A4</span>
+              </summary>
+              <div class="calibration-body">
+                <div class="dims-grid">
+                  <div class="dim-field">
+                    <label for="calib-paper">Paper Size</label>
+                    <select id="calib-paper" class="bulk-select" onchange="savePrintPrefs(); updateBulkPreview(); updatePastePreview();">
+                      <option value="a4">A4 (210×297)</option>
+                      <option value="letter">US Letter</option>
+                    </select>
+                  </div>
+                  <div class="dim-field">
+                    <label for="calib-skip-slots">Skip Slots <span id="skip-max-hint">(0–19)</span></label>
+                    <input type="number" id="calib-skip-slots" class="num-input" min="0" max="40" step="1" value="0" oninput="savePrintPrefs(); updateBulkPreview(); updatePastePreview();">
+                  </div>
+                  <div class="dim-field">
+                    <label for="calib-top-mm">Top Margin (mm)</label>
+                    <input type="number" id="calib-top-mm" class="num-input" min="0" max="50" step="0.5" value="10" oninput="savePrintPrefs(); updateBulkPreview(); updatePastePreview();">
+                  </div>
+                  <div class="dim-field">
+                    <label for="calib-left-mm">Left Offset (mm)</label>
+                    <input type="number" id="calib-left-mm" class="num-input" min="-25" max="25" step="0.5" value="0" oninput="savePrintPrefs();">
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
 
           <div class="options-strip">
@@ -263,7 +313,7 @@
             </label>
             <label class="check-label">
               <input type="checkbox" id="opt-level-color" onchange="savePrintPrefs(); updateLabel(); filterHistory();">
-              <span>Level Color Bar</span>
+              <span>Level Color</span>
             </label>
             <div class="copies-wrap">
               <label for="opt-copies">Copies:</label>
@@ -272,6 +322,20 @@
                 <option value="2">2×</option>
                 <option value="3">3×</option>
                 <option value="4">4×</option>
+              </select>
+            </div>
+            <div class="copies-wrap">
+              <label for="opt-ec-level">QR:</label>
+              <select id="opt-ec-level" class="copies-select" onchange="savePrintPrefs(); updateLabel();">
+                <option value="M">Std (M)</option>
+                <option value="H">Tough (H)</option>
+              </select>
+            </div>
+            <div class="copies-wrap">
+              <label for="opt-layout">Style:</label>
+              <select id="opt-layout" class="copies-select" onchange="savePrintPrefs(); updateLabel();">
+                <option value="dual">Dual QR</option>
+                <option value="single">Single QR</option>
               </select>
             </div>
           </div>
@@ -329,12 +393,29 @@
     </div>
   </div>
 
+  <!-- Mobile Sticky Quick Bar -->
+  <div id="mobile-sticky-bar">
+    <div class="sticky-code-info">
+      <span id="sticky-code-val" class="sticky-code-val">T0-A03-001-04-B</span>
+      <span id="sticky-code-meta" class="sticky-code-meta">90×24mm · QR-M</span>
+    </div>
+    <div class="sticky-actions">
+      <button type="button" class="sticky-btn sticky-btn-preview" onclick="scrollToPreviewPanel()">👁️</button>
+      <button type="button" class="sticky-btn sticky-btn-save" onclick="saveToHistory()">💾 Save</button>
+      <button type="button" class="sticky-btn sticky-btn-print" onclick="printSingle()">🖨️ Print</button>
+    </div>
+  </div>
+
   <!-- Dedicated Print Mount -->
   <div id="print-area">
     <div id="label-grid"></div>
   </div>
 
-  <div id="toast"></div>
+  <!-- Toast with Inline Undo -->
+  <div id="toast">
+    <span id="toast-text"></span>
+    <button type="button" id="toast-undo-btn" class="toast-undo-btn" style="display:none;" onclick="triggerToastUndo()">Undo</button>
+  </div>
 
   <!-- Confirmation Modal -->
   <div id="modal-overlay" class="modal-overlay" onclick="if (event.target === this) closeModal();">
@@ -343,6 +424,38 @@
       <div class="btn-row">
         <button type="button" class="action-btn btn-secondary" onclick="closeModal()">Cancel</button>
         <button type="button" class="action-btn btn-danger" id="modal-confirm-btn">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Save Named Profile Modal -->
+  <div id="profile-modal-overlay" class="modal-overlay" onclick="if (event.target === this) closeSaveProfileModal();">
+    <div class="modal-box">
+      <h3>💾 Save Label Profile</h3>
+      <p>Saves your current printer mode, paper size, label dimensions, margins, QR durability, and style for 1-click switching.</p>
+      <input type="text" id="profile-name-input" class="text-input" placeholder="e.g. Zebra 100×25 Thermal" onkeydown="if (event.key === 'Enter') confirmSaveProfile();">
+      <div class="btn-row">
+        <button type="button" class="action-btn btn-secondary" onclick="closeSaveProfileModal()">Cancel</button>
+        <button type="button" class="action-btn btn-primary" onclick="confirmSaveProfile()">Save Profile</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Offline Camera Scanner Modal -->
+  <div id="scan-modal-overlay" class="modal-overlay" onclick="if (event.target === this) closeScannerModal();">
+    <div class="modal-box">
+      <h3>📷 Offline Camera Scanner</h3>
+      <div class="order-group" style="margin-bottom: 8px;">
+        <button type="button" id="scan-mode-single" class="parity-btn active" onclick="setScanMode('single')">Load Single</button>
+        <button type="button" id="scan-mode-queue" class="parity-btn" onclick="setScanMode('queue')">Queue Reprint Log</button>
+      </div>
+      <div class="scan-video-wrap">
+        <video id="scan-video" playsinline autoplay muted></video>
+        <div class="scan-reticle"></div>
+      </div>
+      <div id="scan-status-text" class="scan-status">Initializing camera...</div>
+      <div class="btn-row">
+        <button type="button" class="action-btn btn-secondary" onclick="closeScannerModal()">Close Scanner</button>
       </div>
     </div>
   </div>
@@ -362,11 +475,11 @@
     </div>
   </div>
 
-  <!-- Warehouse Setup Modal -->
+  <!-- Warehouse Setup & Team Backup Modal -->
   <div id="setup-modal-overlay" class="modal-overlay" onclick="if (event.target === this) closeSetupModal();">
     <div class="modal-box setup-modal">
-      <h3>⚙️ Warehouse Range Setup</h3>
-      <p style="margin-bottom: 12px; font-size: 0.82rem;">Configure your facility's actual floors, aisles, racks, levels, and bins to keep the builder fast and clutter-free.</p>
+      <h3>⚙️ Warehouse Setup &amp; Team Backup</h3>
+      <p style="margin-bottom: 10px; font-size: 0.82rem;">Configure your facility ranges and share setups across phones or laptops.</p>
 
       <div class="setup-grid">
         <div class="setup-field full">
@@ -397,8 +510,35 @@
 
       <div class="btn-row">
         <button type="button" class="action-btn btn-secondary" onclick="resetWarehouseConfig()">Reset Defaults</button>
-        <button type="button" class="action-btn btn-secondary" onclick="closeSetupModal()">Cancel</button>
-        <button type="button" class="action-btn btn-primary" onclick="saveWarehouseConfig()">Save Setup</button>
+        <button type="button" class="action-btn btn-primary" onclick="saveWarehouseConfig()">Save Ranges</button>
+      </div>
+
+      <!-- Team Sync & JSON Backup Section -->
+      <div class="setup-divider">
+        <h3 style="font-size: 0.92rem; margin-bottom: 8px;">🔄 Team Sync &amp; Backup</h3>
+        <label class="check-label" style="margin-bottom: 8px;">
+          <input type="checkbox" id="backup-include-logs">
+          <span>Include Saved Locations Log in .JSON export</span>
+        </label>
+        <div class="btn-row" style="margin-top: 4px;">
+          <button type="button" class="action-btn btn-secondary" onclick="exportTeamBackupJSON()">📤 Export .JSON</button>
+          <label class="action-btn btn-secondary" style="cursor:pointer;">
+            📥 Import .JSON
+            <input type="file" accept=".json,application/json" style="display:none;" onchange="handleTeamBackupImport(event)">
+          </label>
+        </div>
+
+        <div style="margin-top: 10px;">
+          <input type="text" id="team-code-input" class="text-input" placeholder="Paste shared WMSCFG:... setup code here">
+          <div class="btn-row" style="margin-top: 6px;">
+            <button type="button" class="action-btn btn-dark" onclick="copyTeamSetupCode()">📋 Copy Setup Code</button>
+            <button type="button" class="action-btn btn-success" onclick="applyTeamSetupCode()">✅ Apply Code</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="btn-row" style="margin-top: 12px;">
+        <button type="button" class="action-btn btn-secondary" onclick="closeSetupModal()">Close</button>
       </div>
     </div>
   </div>
