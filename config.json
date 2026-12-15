@@ -1,5 +1,5 @@
 {
-  "version": "v2.1",
+  "version": "v2.2",
   "maxBulkBatch": 500,
   "warehouse": {
     "floors": ["F0", "F1", "T0", "T1"],
@@ -14,6 +14,43 @@
     "medium": { "w": 135, "h": 36, "cols": 1, "colGap": 0, "rowGap": 4 },
     "large":  { "w": 185, "h": 50, "cols": 1, "colGap": 0, "rowGap": 5 }
   },
+  "defaultProfiles": [
+    {
+      "id": "builtin-rack-beam",
+      "name": "Narrow Rack Beam (A4 · 90×24mm)",
+      "builtin": true,
+      "prefs": {
+        "mode": "a4", "paper": "a4", "size": "small",
+        "topMarginMm": 10, "leftOffsetMm": 0, "skipSlots": 0,
+        "cutLines": true, "levelColor": false, "copies": 1,
+        "ecLevel": "H", "layout": "dual"
+      }
+    },
+    {
+      "id": "builtin-thermal-100",
+      "name": "Thermal Roll (100×25mm)",
+      "builtin": true,
+      "prefs": {
+        "mode": "thermal", "paper": "a4", "size": "custom",
+        "customW": 100, "customH": 25, "customCols": 1, "customGap": 0,
+        "topMarginMm": 10, "leftOffsetMm": 0, "skipSlots": 0,
+        "cutLines": false, "levelColor": false, "copies": 1,
+        "ecLevel": "H", "layout": "dual"
+      }
+    },
+    {
+      "id": "builtin-compact-bin",
+      "name": "Compact Bin Single-QR (65×22mm)",
+      "builtin": true,
+      "prefs": {
+        "mode": "a4", "paper": "a4", "size": "custom",
+        "customW": 65, "customH": 22, "customCols": 2, "customGap": 4,
+        "topMarginMm": 10, "leftOffsetMm": 0, "skipSlots": 0,
+        "cutLines": true, "levelColor": false, "copies": 1,
+        "ecLevel": "M", "layout": "single"
+      }
+    }
+  ],
   "levelPalette": [
     "#2563eb",
     "#10b981",
