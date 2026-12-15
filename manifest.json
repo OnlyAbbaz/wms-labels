@@ -1,0 +1,10 @@
+{
+  "name": "WMS Location Label Builder",
+  "short_name": "WMS Labels",
+  "description": "Offline QR & rack location label builder for A4 sheets and thermal printers.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f1f5f9",
+  "theme_color": "#0f172a"
+}
