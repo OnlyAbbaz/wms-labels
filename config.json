@@ -1,0 +1,29 @@
+{
+  "version": "v2.1",
+  "maxBulkBatch": 500,
+  "warehouse": {
+    "floors": ["F0", "F1", "T0", "T1"],
+    "maxAisle": 30,
+    "extraZones": ["CR01", "FR01", "FV01", "FNV01"],
+    "maxRack": 30,
+    "maxLevel": 15,
+    "maxBin": 12
+  },
+  "presets": {
+    "small":  { "w": 90,  "h": 24, "cols": 2, "colGap": 6, "rowGap": 3 },
+    "medium": { "w": 135, "h": 36, "cols": 1, "colGap": 0, "rowGap": 4 },
+    "large":  { "w": 185, "h": 50, "cols": 1, "colGap": 0, "rowGap": 5 }
+  },
+  "levelPalette": [
+    "#2563eb",
+    "#10b981",
+    "#f59e0b",
+    "#e11d48",
+    "#7c3aed",
+    "#0891b2",
+    "#ea580c",
+    "#0d9488",
+    "#4f46e5",
+    "#db2777"
+  ]
+}
