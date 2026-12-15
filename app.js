@@ -1,5 +1,5 @@
 /* =====================================================================
-   WMS LOCATION LABEL BUILDER — APPLICATION LOGIC (app.js)
+   WMS LOCATION LABEL BUILDER — APPLICATION LOGIC (v2.2)
    ===================================================================== */
 const {
   STICKER_FONT_STACK,
@@ -12,7 +12,7 @@ const {
 } = window.WMSEngines;
 
 /* === FALLBACK DEFAULTS (Overridden automatically by config.json) === */
-let APP_VERSION = 'v2.1';
+let APP_VERSION = 'v2.2';
 let MAX_BULK_BATCH = 500;
 
 let DEFAULT_WAREHOUSE_CONFIG = {
@@ -30,10 +30,42 @@ let PRESET_SPECS = {
   large:  { w: 185, h: 50, cols: 1, colGap: 0, rowGap: 5 }
 };
 
+let DEFAULT_PROFILES = [
+  {
+    id: 'builtin-rack-beam',
+    name: 'Narrow Rack Beam (A4 · 90×24mm)',
+    builtin: true,
+    prefs: {
+      mode: 'a4', paper: 'a4', size: 'small',
+      topMarginMm: 10, leftOffsetMm: 0, skipSlots: 0,
+      cutLines: true, levelColor: false, copies: 1,
+      ecLevel: 'H', layout: 'dual'
+    }
+  }
+];
+
 let LEVEL_PALETTE = [
   '#2563eb', '#10b981', '#f59e0b', '#e11d48', '#7c3aed',
   '#0891b2', '#ea580c', '#0d9488', '#4f46e5', '#db2777'
 ];
+
+const DEFAULT_PRINT_PREFS = {
+  mode: 'a4',
+  paper: 'a4',
+  size: 'small',
+  customW: 100,
+  customH: 25,
+  customCols: 1,
+  customGap: 3,
+  topMarginMm: 10,
+  leftOffsetMm: 0,
+  skipSlots: 0,
+  cutLines: true,
+  levelColor: false,
+  copies: 1,
+  ecLevel: 'M',
+  layout: 'dual'
+};
 
 /* === SAFE STORAGE & EMBED DETECTION === */
 function isEmbeddedInIframe() {
@@ -64,17 +96,8 @@ function loadJSON(key, fallback) {
 
 /* === APP STATE === */
 let warehouseConfig = JSON.parse(JSON.stringify(DEFAULT_WAREHOUSE_CONFIG));
-let printPrefs = loadJSON('wmsPrintPrefs', {
-  mode: 'a4',
-  size: 'small',
-  customW: 100,
-  customH: 25,
-  customCols: 1,
-  customGap: 3,
-  cutLines: true,
-  levelColor: false,
-  copies: 1
-});
+let printPrefs = loadJSON('wmsPrintPrefs', DEFAULT_PRINT_PREFS);
+let customProfiles = [];
 
 let FLOOR_OPTIONS = [];
 let AISLE_OPTIONS = [];
@@ -87,12 +110,23 @@ const locState = { floor: 'T0', aisle: 'A03', rack: '001', level: '04', bin: 'B'
 let currentCodeOverride = null;
 let bulkPreset = 'rack';
 let rackParity = 'all';
+let bulkOrder = 'rack'; // 'rack' (Bay-by-Bay) or 'level' (Walk-the-Aisle)
 let activeFilterChip = 'ALL';
 let historyList = [];
 let selectedIdsSet = new Set();
 let toastTimer = null;
+let pendingUndoAction = null;
 let pendingModalAction = null;
 let lastPrintCodes = [];
+let lastDupWarn = { code: '', time: 0 };
+
+// Camera Scanner State
+let scanStream = null;
+let scanRafId = null;
+let scanMode = 'single'; // 'single' or 'queue'
+let scanDetector = null;
+let lastScannedCode = { code: '', time: 0 };
+let scanQueueCount = 0;
 
 try {
   const saved = JSON.parse(safeStorageGet('wmsMergedHistory'));
@@ -104,8 +138,19 @@ try {
   historyList = [];
 }
 
+try {
+  const savedProf = JSON.parse(safeStorageGet('wmsCustomProfiles'));
+  if (Array.isArray(savedProf)) customProfiles = savedProf;
+} catch (e) {
+  customProfiles = [];
+}
+
 function getLevelColor(code) {
   return engineLevelColor(code, LEVEL_PALETTE);
+}
+
+function isCodeInHistory(code) {
+  return historyList.some(item => item.code === code);
 }
 
 /* === LOAD config.json === */
@@ -122,11 +167,14 @@ async function loadRemoteConfig() {
     if (cfg.presets) {
       PRESET_SPECS = Object.assign({}, PRESET_SPECS, cfg.presets);
     }
+    if (Array.isArray(cfg.defaultProfiles) && cfg.defaultProfiles.length) {
+      DEFAULT_PROFILES = cfg.defaultProfiles;
+    }
     if (Array.isArray(cfg.levelPalette) && cfg.levelPalette.length) {
       LEVEL_PALETTE = cfg.levelPalette;
     }
   } catch (e) {
-    // Offline or opened via file:// — safely continues with built-in defaults
+    // Offline or opened locally via file://
   }
 }
 
@@ -163,13 +211,30 @@ function rebuildOptionArrays() {
   if (!BIN_OPTIONS.includes(locState.bin)) locState.bin = BIN_OPTIONS[0];
 }
 
-/* === SECTION: TOAST & MODALS === */
-function showToast(message) {
+/* === SECTION: TOAST (WITH UNDO) & MODALS === */
+function showToast(message, undoCallback = null) {
   const toast = document.getElementById('toast');
-  toast.textContent = message;
+  const textEl = document.getElementById('toast-text');
+  const undoBtn = document.getElementById('toast-undo-btn');
+
+  textEl.textContent = message;
+  pendingUndoAction = typeof undoCallback === 'function' ? undoCallback : null;
+  undoBtn.style.display = pendingUndoAction ? 'inline-block' : 'none';
+
   toast.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toast.classList.remove('show'), 2500);
+  toastTimer = setTimeout(() => {
+    toast.classList.remove('show');
+    pendingUndoAction = null;
+  }, pendingUndoAction ? 6000 : 2600);
+}
+
+function triggerToastUndo() {
+  if (typeof pendingUndoAction === 'function') {
+    const fn = pendingUndoAction;
+    pendingUndoAction = null;
+    fn();
+  }
 }
 
 function openModal(message, onConfirm) {
@@ -192,6 +257,7 @@ function closePrintFallbackModal() {
   document.getElementById('print-fallback-overlay').classList.remove('open');
 }
 
+/* === SECTION: WAREHOUSE SETUP & TEAM BACKUP / SHARE CODE === */
 function openSetupModal() {
   document.getElementById('setup-floors').value = warehouseConfig.floors.join(', ');
   document.getElementById('setup-max-aisle').value = warehouseConfig.maxAisle;
@@ -199,6 +265,7 @@ function openSetupModal() {
   document.getElementById('setup-max-rack').value = warehouseConfig.maxRack;
   document.getElementById('setup-max-level').value = warehouseConfig.maxLevel;
   document.getElementById('setup-max-bin').value = warehouseConfig.maxBin;
+  document.getElementById('team-code-input').value = '';
   document.getElementById('setup-modal-overlay').classList.add('open');
 }
 
@@ -244,7 +311,189 @@ function resetWarehouseConfig() {
   showToast('Warehouse setup reset to config.json defaults');
 }
 
-/* === SECTION: SINGLE BUILDER & KEYBOARD SHORTCUTS === */
+function buildTeamPayload(includeLogs) {
+  const payload = {
+    wmsBackupVersion: APP_VERSION,
+    exportedAt: new Date().toISOString(),
+    warehouseConfig,
+    printPrefs,
+    customProfiles
+  };
+  if (includeLogs) payload.historyList = historyList;
+  return payload;
+}
+
+function applyTeamPayload(payload) {
+  if (!payload || typeof payload !== 'object') throw new Error('Invalid backup data');
+  if (payload.warehouseConfig && Array.isArray(payload.warehouseConfig.floors)) {
+    warehouseConfig = Object.assign({}, DEFAULT_WAREHOUSE_CONFIG, payload.warehouseConfig);
+    safeStorageSet('wmsWarehouseConfig', JSON.stringify(warehouseConfig));
+  }
+  if (payload.printPrefs && typeof payload.printPrefs === 'object') {
+    printPrefs = Object.assign({}, DEFAULT_PRINT_PREFS, payload.printPrefs);
+    safeStorageSet('wmsPrintPrefs', JSON.stringify(printPrefs));
+  }
+  if (Array.isArray(payload.customProfiles)) {
+    customProfiles = payload.customProfiles;
+    safeStorageSet('wmsCustomProfiles', JSON.stringify(customProfiles));
+  }
+  if (Array.isArray(payload.historyList)) {
+    const existingCodes = new Set(historyList.map(i => i.code));
+    const merged = [...historyList];
+    payload.historyList.forEach(item => {
+      if (item && item.code && !existingCodes.has(item.code)) {
+        const entry = {
+          id: item.id || (Date.now() + Math.random()),
+          code: String(item.code),
+          timestamp: item.timestamp || new Date().toLocaleString()
+        };
+        merged.push(entry);
+        selectedIdsSet.add(entry.id);
+        existingCodes.add(entry.code);
+      }
+    });
+    historyList = merged;
+    safeStorageSet('wmsMergedHistory', JSON.stringify(historyList));
+  }
+
+  rebuildOptionArrays();
+  renderAllBuilderButtons();
+  restorePrintPrefsUI();
+  renderProfilesDropdown();
+  initBulkDropdowns();
+  updateLabel();
+  filterHistory();
+  closeSetupModal();
+  showToast('Team setup imported successfully!');
+}
+
+function exportTeamBackupJSON() {
+  const includeLogs = document.getElementById('backup-include-logs').checked;
+  const payload = buildTeamPayload(includeLogs);
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  downloadBlob(blob, includeLogs ? 'wms_full_backup.json' : 'wms_team_setup.json');
+  showToast(includeLogs ? 'Full backup (.json) downloaded' : 'Team setup (.json) downloaded');
+}
+
+function handleTeamBackupImport(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    try {
+      const parsed = JSON.parse(e.target.result);
+      applyTeamPayload(parsed);
+    } catch (err) {
+      showToast('Invalid backup JSON file');
+    }
+  };
+  reader.readAsText(file);
+  event.target.value = '';
+}
+
+function copyTeamSetupCode() {
+  const payload = buildTeamPayload(false);
+  const encoded = 'WMSCFG:' + btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(encoded)
+      .then(() => showToast('Setup code copied! Paste in WhatsApp/chat'))
+      .catch(() => {
+        document.getElementById('team-code-input').value = encoded;
+        showToast('Setup code generated in box below — copy it');
+      });
+  } else {
+    document.getElementById('team-code-input').value = encoded;
+    showToast('Setup code generated in box below — copy it');
+  }
+}
+
+function applyTeamSetupCode() {
+  const raw = (document.getElementById('team-code-input').value || '').trim();
+  if (!raw) { showToast('Paste a WMSCFG:... code first'); return; }
+  try {
+    const clean = raw.startsWith('WMSCFG:') ? raw.slice(7).trim() : raw;
+    const jsonStr = decodeURIComponent(escape(atob(clean)));
+    const parsed = JSON.parse(jsonStr);
+    applyTeamPayload(parsed);
+  } catch (err) {
+    showToast('Invalid setup code');
+  }
+}
+
+/* === SECTION: NAMED LABEL PROFILES === */
+function getAllProfiles() {
+  return [...DEFAULT_PROFILES, ...customProfiles];
+}
+
+function renderProfilesDropdown(selectedId = '') {
+  const sel = document.getElementById('profile-select');
+  const all = getAllProfiles();
+  sel.innerHTML = `<option value="">— Quick Label Profiles —</option>` +
+    all.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('');
+  if (selectedId && all.some(p => p.id === selectedId)) sel.value = selectedId;
+  updateProfileDeleteState();
+}
+
+function updateProfileDeleteState() {
+  const val = document.getElementById('profile-select').value;
+  const isCustom = customProfiles.some(p => p.id === val);
+  document.getElementById('btn-delete-profile').disabled = !isCustom;
+}
+
+function applySelectedProfile() {
+  const id = document.getElementById('profile-select').value;
+  updateProfileDeleteState();
+  if (!id) return;
+  const prof = getAllProfiles().find(p => p.id === id);
+  if (!prof || !prof.prefs) return;
+
+  printPrefs = Object.assign({}, DEFAULT_PRINT_PREFS, printPrefs, prof.prefs);
+  safeStorageSet('wmsPrintPrefs', JSON.stringify(printPrefs));
+  restorePrintPrefsUI();
+  updateLabel();
+  filterHistory();
+  showToast(`Loaded profile: ${prof.name}`);
+}
+
+function openSaveProfileModal() {
+  const geom = getActivePrintGeometry();
+  const suggested = `${geom.mode === 'thermal' ? 'Thermal' : geom.paper.toUpperCase()} ${geom.w}×${geom.h}mm`;
+  const input = document.getElementById('profile-name-input');
+  input.value = suggested;
+  document.getElementById('profile-modal-overlay').classList.add('open');
+  setTimeout(() => input.focus(), 60);
+}
+
+function closeSaveProfileModal() {
+  document.getElementById('profile-modal-overlay').classList.remove('open');
+}
+
+function confirmSaveProfile() {
+  const name = (document.getElementById('profile-name-input').value || '').trim();
+  if (!name) { showToast('Enter a profile name'); return; }
+
+  const id = 'custom-' + Date.now();
+  const profile = { id, name, builtin: false, prefs: Object.assign({}, printPrefs) };
+  customProfiles.push(profile);
+  safeStorageSet('wmsCustomProfiles', JSON.stringify(customProfiles));
+  renderProfilesDropdown(id);
+  closeSaveProfileModal();
+  showToast(`Saved profile "${name}"`);
+}
+
+function deleteSelectedProfile() {
+  const id = document.getElementById('profile-select').value;
+  const prof = customProfiles.find(p => p.id === id);
+  if (!prof) return;
+  openModal(`Delete saved profile "${prof.name}"?`, () => {
+    customProfiles = customProfiles.filter(p => p.id !== id);
+    safeStorageSet('wmsCustomProfiles', JSON.stringify(customProfiles));
+    renderProfilesDropdown('');
+    showToast('Profile deleted');
+  });
+}
+
+/* === SECTION: SINGLE BUILDER, DUPLICATE GUARD & STICKY MOBILE BAR === */
 function renderButtonRow(type, options) {
   const container = document.getElementById('btn-' + type);
   container.innerHTML = options.map(val => {
@@ -303,6 +552,43 @@ function getCurrentLocationCode() {
   return `${locState.floor}-${locState.aisle}-${locState.rack}-${locState.level}-${locState.bin}`;
 }
 
+function updateDuplicateAndStickyUI() {
+  const code = getCurrentLocationCode();
+  const exists = isCodeInHistory(code);
+  const geom = getActivePrintGeometry();
+
+  const dupBadge = document.getElementById('dup-guard-badge');
+  if (dupBadge) dupBadge.classList.toggle('visible', exists);
+
+  const stickyCode = document.getElementById('sticky-code-val');
+  const stickyMeta = document.getElementById('sticky-code-meta');
+  if (stickyCode) stickyCode.textContent = code;
+  if (stickyMeta) {
+    stickyMeta.textContent = exists
+      ? `✓ Already in Log · ${geom.w}×${geom.h}mm`
+      : `${geom.w}×${geom.h}mm · QR-${geom.ecLevel}`;
+    stickyMeta.classList.toggle('is-dup', exists);
+  }
+}
+
+function scrollToPreviewPanel() {
+  const panel = document.getElementById('preview-panel');
+  if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function setupMobileStickyObserver() {
+  const previewEl = document.getElementById('label-preview-wrapper');
+  const stickyBar = document.getElementById('mobile-sticky-bar');
+  if (!previewEl || !stickyBar || typeof IntersectionObserver === 'undefined') return;
+
+  const observer = new IntersectionObserver((entries) => {
+    const isPreviewVisible = entries[0].isIntersecting;
+    stickyBar.classList.toggle('visible', !isPreviewVisible);
+  }, { threshold: 0.15 });
+
+  observer.observe(previewEl);
+}
+
 function switchBuilderTab(mode) {
   ['single', 'bulk', 'paste'].forEach(tab => {
     document.getElementById(`tab-btn-${tab}`).classList.toggle('active', tab === mode);
@@ -320,12 +606,125 @@ document.addEventListener('keydown', (e) => {
     closeModal();
     closeSetupModal();
     closePrintFallbackModal();
+    closeSaveProfileModal();
+    closeScannerModal();
   }
 });
 
-/* === SECTION: PRINT DIMENSIONS, PREVIEW & PNG EXPORT === */
+/* === SECTION: OFFLINE CAMERA QR SCANNER (ANDROID CHROME BarcodeDetector) === */
+function setScanMode(mode) {
+  scanMode = mode;
+  document.getElementById('scan-mode-single').classList.toggle('active', mode === 'single');
+  document.getElementById('scan-mode-queue').classList.toggle('active', mode === 'queue');
+  document.getElementById('scan-status-text').textContent =
+    mode === 'queue'
+      ? `Queue Mode active (${scanQueueCount} scanned) — point at damaged stickers`
+      : 'Point rear camera at any location QR or barcode';
+}
+
+async function openScannerModal() {
+  scanQueueCount = 0;
+  lastScannedCode = { code: '', time: 0 };
+  document.getElementById('scan-modal-overlay').classList.add('open');
+  const statusEl = document.getElementById('scan-status-text');
+  statusEl.classList.remove('error');
+
+  if (!('BarcodeDetector' in window)) {
+    statusEl.classList.add('error');
+    statusEl.textContent = 'Offline BarcodeDetector is supported on Android Chrome, ChromeOS & Edge. On this browser, please type or use Paste/CSV.';
+    return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    statusEl.classList.add('error');
+    statusEl.textContent = 'Camera access requires HTTPS (GitHub Pages link) and camera permission.';
+    return;
+  }
+
+  try {
+    statusEl.textContent = 'Starting rear camera...';
+    scanDetector = new window.BarcodeDetector({
+      formats: ['qr_code', 'code_128', 'code_39', 'ean_13', 'upc_a']
+    });
+    scanStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+    const video = document.getElementById('scan-video');
+    video.srcObject = scanStream;
+    await video.play();
+    setScanMode(scanMode);
+    scheduleNextScanFrame();
+  } catch (err) {
+    console.error(err);
+    statusEl.classList.add('error');
+    statusEl.textContent = 'Could not open camera. Check browser camera permissions.';
+  }
+}
+
+function scheduleNextScanFrame() {
+  if (!scanStream) return;
+  scanRafId = setTimeout(async () => {
+    const video = document.getElementById('scan-video');
+    if (scanStream && scanDetector && video && video.readyState >= 2) {
+      try {
+        const codes = await scanDetector.detect(video);
+        if (codes && codes.length > 0) {
+          const rawVal = String(codes[0].rawValue || '').trim().toUpperCase();
+          const now = Date.now();
+          if (rawVal && (rawVal !== lastScannedCode.code || now - lastScannedCode.time > 2500)) {
+            lastScannedCode = { code: rawVal, time: now };
+            if (navigator.vibrate) navigator.vibrate(120);
+            handleScannedValue(rawVal);
+            if (scanMode === 'single') return;
+          }
+        }
+      } catch (e) {
+        // Ignore single-frame detection errors
+      }
+    }
+    scheduleNextScanFrame();
+  }, 160);
+}
+
+function handleScannedValue(val) {
+  if (scanMode === 'single') {
+    document.getElementById('builder-input').value = val;
+    handleDirectCodeInput(val);
+    closeScannerModal();
+    showToast(`Scanned: ${val}`);
+  } else {
+    scanQueueCount++;
+    addCodesToHistory([val], true);
+    document.getElementById('scan-status-text').textContent =
+      `Queued ${val} (${scanQueueCount} scanned) — aim at next sticker`;
+  }
+}
+
+function closeScannerModal() {
+  if (scanRafId) { clearTimeout(scanRafId); scanRafId = null; }
+  if (scanStream) {
+    scanStream.getTracks().forEach(t => t.stop());
+    scanStream = null;
+  }
+  const video = document.getElementById('scan-video');
+  if (video) video.srcObject = null;
+  document.getElementById('scan-modal-overlay').classList.remove('open');
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && scanStream) closeScannerModal();
+});
+
+/* === SECTION: PRINT DIMENSIONS, CALIBRATION, PREVIEW & HD PNG === */
 function getActivePrintGeometry() {
   const mode = printPrefs.mode;
+  const paper = printPrefs.paper === 'letter' ? 'letter' : 'a4';
+  const pageW = paper === 'letter' ? 215.9 : 210;
+  const pageH = paper === 'letter' ? 279.4 : 297;
+  const topMarginMm = Math.max(0, Math.min(50, Number(printPrefs.topMarginMm ?? 10)));
+  const leftOffsetMm = Math.max(-25, Math.min(25, Number(printPrefs.leftOffsetMm || 0)));
+
   const size = printPrefs.size;
   let spec;
   if (size === 'custom') {
@@ -341,32 +740,67 @@ function getActivePrintGeometry() {
   }
 
   let perPage = 1;
+  let skipSlots = 0;
   if (mode === 'a4') {
-    const usableW = 190;
-    const usableH = 277;
+    const usableW = pageW - 20;
+    const usableH = Math.max(spec.h, pageH - topMarginMm - 8);
     const maxColsFit = Math.max(1, Math.floor((usableW + spec.colGap) / (spec.w + spec.colGap)));
     const cols = Math.min(spec.cols, maxColsFit);
     const rows = Math.max(1, Math.floor((usableH + spec.rowGap) / (spec.h + spec.rowGap)));
     spec.cols = cols;
     perPage = cols * rows;
+    skipSlots = Math.max(0, Math.min(perPage - 1, Math.floor(Number(printPrefs.skipSlots) || 0)));
   }
 
   return {
     mode,
+    paper,
+    pageW,
+    pageH,
+    topMarginMm,
+    leftOffsetMm,
+    skipSlots,
     size,
     ...spec,
     perPage,
     cutLines: !!printPrefs.cutLines,
     levelColor: !!printPrefs.levelColor,
-    copies: Math.max(1, Math.min(4, Number(printPrefs.copies) || 1))
+    copies: Math.max(1, Math.min(4, Number(printPrefs.copies) || 1)),
+    ecLevel: printPrefs.ecLevel === 'H' ? 'H' : 'M',
+    layout: printPrefs.layout === 'single' ? 'single' : 'dual'
   };
+}
+
+function updateCalibrationSummaryUI() {
+  const geom = getActivePrintGeometry();
+  const skipInput = document.getElementById('calib-skip-slots');
+  const skipHint = document.getElementById('skip-max-hint');
+  if (skipInput) skipInput.max = String(Math.max(0, geom.perPage - 1));
+  if (skipHint) skipHint.textContent = `(0–${Math.max(0, geom.perPage - 1)})`;
+
+  const pill = document.getElementById('calib-summary-pill');
+  if (pill) {
+    const paperTag = geom.paper === 'letter' ? 'Letter' : 'A4';
+    const skipTag = geom.skipSlots > 0 ? ` · Skip ${geom.skipSlots}` : '';
+    const offsetTag = (geom.topMarginMm !== 10 || geom.leftOffsetMm !== 0)
+      ? ` · T:${geom.topMarginMm} L:${geom.leftOffsetMm >= 0 ? '+' : ''}${geom.leftOffsetMm}`
+      : '';
+    pill.textContent = `${paperTag}${skipTag}${offsetTag}`;
+  }
 }
 
 function savePrintPrefs() {
   printPrefs.cutLines = document.getElementById('opt-cut-lines').checked;
   printPrefs.levelColor = document.getElementById('opt-level-color').checked;
   printPrefs.copies = Number(document.getElementById('opt-copies').value) || 1;
+  printPrefs.ecLevel = document.getElementById('opt-ec-level').value === 'H' ? 'H' : 'M';
+  printPrefs.layout = document.getElementById('opt-layout').value === 'single' ? 'single' : 'dual';
+  printPrefs.paper = document.getElementById('calib-paper').value === 'letter' ? 'letter' : 'a4';
+  printPrefs.skipSlots = Math.max(0, parseInt(document.getElementById('calib-skip-slots').value, 10) || 0);
+  printPrefs.topMarginMm = Math.max(0, Math.min(50, Number(document.getElementById('calib-top-mm').value) || 0));
+  printPrefs.leftOffsetMm = Math.max(-25, Math.min(25, Number(document.getElementById('calib-left-mm').value) || 0));
   safeStorageSet('wmsPrintPrefs', JSON.stringify(printPrefs));
+  updateCalibrationSummaryUI();
 }
 
 function setPrintMode(mode) {
@@ -375,6 +809,7 @@ function setPrintMode(mode) {
   document.getElementById('mode-thermal-btn').classList.toggle('active', mode === 'thermal');
   document.getElementById('custom-cols-wrap').style.display = mode === 'a4' ? 'block' : 'none';
   document.getElementById('custom-gap-wrap').style.display = mode === 'a4' ? 'block' : 'none';
+  document.getElementById('calibration-details').style.display = mode === 'a4' ? 'block' : 'none';
   savePrintPrefs();
   updateBulkPreview();
   updatePastePreview();
@@ -405,11 +840,12 @@ function updateLabel() {
   const textEl = document.getElementById('label-text-display');
   const qrLeft = document.getElementById('qrcode-left');
   const qrRight = document.getElementById('qrcode-right');
+  const isSingle = geom.layout === 'single';
 
   const pxPerMm = geom.w > 150 ? 2.65 : (geom.w > 115 ? 3.1 : 3.5);
   const previewW = Math.round(Math.min(500, Math.max(220, geom.w * pxPerMm)));
   const previewH = Math.round(Math.min(180, Math.max(58, (previewW * geom.h) / geom.w)));
-  const qrPx = Math.round(Math.min(previewH * 0.70, previewW * 0.20));
+  const qrPx = Math.round(Math.min(previewH * 0.70, previewW * (isSingle ? 0.28 : 0.20)));
   const padX = Math.round(Math.max(8, previewW * 0.036));
 
   card.style.width = `${previewW}px`;
@@ -426,14 +862,17 @@ function updateLabel() {
   qrLeft.style.height = `${qrPx}px`;
   qrRight.style.width = `${qrPx}px`;
   qrRight.style.height = `${qrPx}px`;
+  qrRight.style.display = isSingle ? 'none' : 'flex';
 
   textEl.innerHTML = buildFittedTextSVG(codeValue, geom);
 
-  const qrUrl = OfflineQR.toDataURL(codeValue, 320, 2);
+  const qrUrl = OfflineQR.toDataURL(codeValue, 320, 2, geom.ecLevel);
   const imgTag = `<img src="${qrUrl}" alt="QR ${escapeHtml(codeValue)}">`;
   qrLeft.innerHTML = imgTag;
-  qrRight.innerHTML = imgTag;
+  qrRight.innerHTML = isSingle ? '' : imgTag;
 
+  updateCalibrationSummaryUI();
+  updateDuplicateAndStickyUI();
   updateBulkPreview();
   updatePastePreview();
 }
@@ -442,6 +881,7 @@ function exportLabelPNG() {
   try {
     const codeValue = getCurrentLocationCode();
     const geom = getActivePrintGeometry();
+    const isSingle = geom.layout === 'single';
 
     const pxPerMm = 12;
     const W = Math.round(geom.w * pxPerMm);
@@ -471,10 +911,10 @@ function exportLabelPNG() {
       ctx.fillRect(0, H - barH, W, barH);
     }
 
-    const { size, modules } = OfflineQR.generateMatrix(codeValue);
+    const { size, modules } = OfflineQR.generateMatrix(codeValue, geom.ecLevel);
     const quiet = 2;
     const totalMod = size + quiet * 2;
-    const targetQrPx = Math.min(H * 0.70, W * 0.20);
+    const targetQrPx = Math.min(H * 0.70, W * (isSingle ? 0.28 : 0.20));
     const modScale = Math.max(2, Math.floor(targetQrPx / totalMod));
     const qrDrawPx = totalMod * modScale;
     const padX = Math.round(Math.max(24, W * 0.038));
@@ -493,18 +933,21 @@ function exportLabelPNG() {
       }
     };
     drawQRAt(padX);
-    drawQRAt(W - padX - qrDrawPx);
+    if (!isSingle) drawQRAt(W - padX - qrDrawPx);
 
-    const availSlotW = Math.max(60, W - (padX * 2) - (qrDrawPx * 2));
+    const textAreaLeft = padX + qrDrawPx;
+    const textAreaRight = isSingle ? (W - padX) : (W - padX - qrDrawPx);
+    const availSlotW = Math.max(60, textAreaRight - textAreaLeft);
     const sidePadPx = Math.max(18, Math.round(availSlotW * 0.045));
-    const { fontSize, scaleX } = computeFittedTextSpec(codeValue, availSlotW, H, sidePadPx);
+    const { fontSize, scaleX } = computeFittedTextSpec(codeValue, availSlotW, H, sidePadPx, isSingle ? 0.54 : 0.48);
+
     ctx.fillStyle = '#000000';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.font = `800 ${fontSize.toFixed(1)}px ${STICKER_FONT_STACK}`;
 
     ctx.save();
-    ctx.translate(W / 2, H / 2);
+    ctx.translate(textAreaLeft + availSlotW / 2, H / 2);
     ctx.scale(scaleX, 1);
     ctx.fillText(codeValue, 0, 0);
     ctx.restore();
@@ -534,7 +977,7 @@ function exportLabelPNG() {
   }
 }
 
-/* === SECTION: BULK RACK / AISLE GENERATOR === */
+/* === SECTION: BULK RACK / AISLE GENERATOR (WITH WALK-ORDER SORTING) === */
 function fillSelect(selectId, options, defaultVal) {
   const el = document.getElementById(selectId);
   el.innerHTML = options.map(val => {
@@ -616,6 +1059,13 @@ function setRackParity(parity) {
   updateBulkPreview();
 }
 
+function setBulkOrder(order) {
+  bulkOrder = order === 'level' ? 'level' : 'rack';
+  document.getElementById('order-rack').classList.toggle('active', bulkOrder === 'rack');
+  document.getElementById('order-level').classList.toggle('active', bulkOrder === 'level');
+  updateBulkPreview();
+}
+
 function handleBulkRangeChange(field, bound) {
   const options = BULK_OPTION_MAP[field];
   const fromEl = document.getElementById(`bulk-${field}-from`);
@@ -655,11 +1105,25 @@ function computeBulkBatch() {
   if (totalCount > MAX_BULK_BATCH) return { totalCount, overLimit: true, codes: [] };
 
   const codes = [];
-  for (let a = aFrom; a <= aTo; a++) {
-    for (const rack of selectedRacks) {
+  if (bulkOrder === 'level') {
+    // Walk-the-Aisle: Aisle -> Level -> Rack -> Bin
+    for (let a = aFrom; a <= aTo; a++) {
       for (let l = lFrom; l <= lTo; l++) {
-        for (let b = bFrom; b <= bTo; b++) {
-          codes.push(`${floor}-${AISLE_OPTIONS[a]}-${rack}-${LEVEL_OPTIONS[l]}-${BIN_OPTIONS[b]}`);
+        for (const rack of selectedRacks) {
+          for (let b = bFrom; b <= bTo; b++) {
+            codes.push(`${floor}-${AISLE_OPTIONS[a]}-${rack}-${LEVEL_OPTIONS[l]}-${BIN_OPTIONS[b]}`);
+          }
+        }
+      }
+    }
+  } else {
+    // Bay-by-Bay: Aisle -> Rack -> Level -> Bin
+    for (let a = aFrom; a <= aTo; a++) {
+      for (const rack of selectedRacks) {
+        for (let l = lFrom; l <= lTo; l++) {
+          for (let b = bFrom; b <= bTo; b++) {
+            codes.push(`${floor}-${AISLE_OPTIONS[a]}-${rack}-${LEVEL_OPTIONS[l]}-${BIN_OPTIONS[b]}`);
+          }
         }
       }
     }
@@ -673,8 +1137,10 @@ function formatPageEstimate(labelCount) {
   if (geom.mode === 'thermal') {
     return `${totalPrinted} thermal label${totalPrinted === 1 ? '' : 's'}`;
   }
-  const pages = Math.ceil(totalPrinted / geom.perPage);
-  return `${pages} A4 page${pages === 1 ? '' : 's'}${geom.copies > 1 ? ` (${geom.copies}×)` : ''}`;
+  const paperTag = geom.paper === 'letter' ? 'Letter' : 'A4';
+  const totalSlotsNeeded = totalPrinted > 0 ? totalPrinted + geom.skipSlots : 0;
+  const pages = totalSlotsNeeded > 0 ? Math.ceil(totalSlotsNeeded / geom.perPage) : 0;
+  return `${pages} ${paperTag} page${pages === 1 ? '' : 's'}${geom.copies > 1 ? ` (${geom.copies}×)` : ''}`;
 }
 
 function renderPreviewChips(containerId, codes) {
@@ -730,6 +1196,7 @@ function addCodesToHistory(codes, skipExisting) {
   safeStorageSet('wmsMergedHistory', JSON.stringify(historyList));
 
   filterHistory();
+  updateDuplicateAndStickyUI();
   const skipped = codes.length - toInsert.length;
   showToast(skipped > 0
     ? `Added ${toInsert.length} (${skipped} duplicate${skipped === 1 ? '' : 's'} skipped)`
@@ -835,7 +1302,7 @@ function downloadPastePDF() {
   downloadCodesPDF(codes, 'wms_reprint_list');
 }
 
-/* === SECTION: SAVED LOCATIONS LOG === */
+/* === SECTION: SAVED LOCATIONS LOG (WITH DUPLICATE GUARD & UNDO) === */
 function loadFromHistoryById(id) {
   const item = historyList.find(i => i.id === id);
   if (!item) return;
@@ -847,12 +1314,41 @@ function loadFromHistoryById(id) {
 
 function saveToHistory() {
   const codeValue = getCurrentLocationCode();
-  const entry = { id: Date.now(), code: codeValue, timestamp: new Date().toLocaleString() };
+  const now = Date.now();
+
+  // Duplicate guard: warns on first tap, allows saving on second tap within 4 seconds
+  if (isCodeInHistory(codeValue)) {
+    if (lastDupWarn.code !== codeValue || (now - lastDupWarn.time) > 4000) {
+      lastDupWarn = { code: codeValue, time: now };
+      showToast(`${codeValue} is already in log — tap Save again to duplicate`);
+      return;
+    }
+  }
+  lastDupWarn = { code: '', time: 0 };
+
+  const entry = { id: now, code: codeValue, timestamp: new Date().toLocaleString() };
   historyList.unshift(entry);
   selectedIdsSet.add(entry.id);
   safeStorageSet('wmsMergedHistory', JSON.stringify(historyList));
   filterHistory();
+  updateDuplicateAndStickyUI();
   showToast(`Saved ${codeValue}`);
+}
+
+function snapshotHistoryForUndo() {
+  return {
+    list: historyList.map(item => ({ ...item })),
+    selected: new Set(selectedIdsSet)
+  };
+}
+
+function restoreHistorySnapshot(snap, msg = 'Restored deleted logs') {
+  historyList = snap.list;
+  selectedIdsSet = snap.selected;
+  safeStorageSet('wmsMergedHistory', JSON.stringify(historyList));
+  filterHistory();
+  updateDuplicateAndStickyUI();
+  showToast(msg);
 }
 
 function renderFilterChips() {
@@ -991,36 +1487,42 @@ function toggleSelectAll() {
 }
 
 function requestDeleteSingle(id) {
-  openModal('Delete this saved location?', () => {
-    historyList = historyList.filter(i => i.id !== id);
-    selectedIdsSet.delete(id);
-    safeStorageSet('wmsMergedHistory', JSON.stringify(historyList));
-    filterHistory();
-    showToast('Location deleted');
-  });
+  const snap = snapshotHistoryForUndo();
+  const removed = historyList.find(i => i.id === id);
+  historyList = historyList.filter(i => i.id !== id);
+  selectedIdsSet.delete(id);
+  safeStorageSet('wmsMergedHistory', JSON.stringify(historyList));
+  filterHistory();
+  updateDuplicateAndStickyUI();
+  showToast(`Deleted ${removed ? removed.code : 'location'}`, () => restoreHistorySnapshot(snap, 'Location restored'));
 }
 
 function requestDeleteSelected() {
   const visibleIds = Array.from(document.querySelectorAll('.hist-checkbox:checked')).map(cb => Number(cb.value));
   if (visibleIds.length === 0) return;
   openModal(`Delete ${visibleIds.length} selected location(s)?`, () => {
+    const snap = snapshotHistoryForUndo();
     const removeSet = new Set(visibleIds);
     historyList = historyList.filter(i => !removeSet.has(i.id));
     visibleIds.forEach(id => selectedIdsSet.delete(id));
     safeStorageSet('wmsMergedHistory', JSON.stringify(historyList));
     filterHistory();
-    showToast(`Deleted ${visibleIds.length} log(s)`);
+    updateDuplicateAndStickyUI();
+    showToast(`Deleted ${visibleIds.length} log(s)`, () => restoreHistorySnapshot(snap, `Restored ${visibleIds.length} log(s)`));
   });
 }
 
 function requestClearHistory() {
   if (historyList.length === 0) { showToast('Log is already empty'); return; }
-  openModal('Clear ALL saved locations? This cannot be undone.', () => {
+  openModal('Clear ALL saved locations?', () => {
+    const snap = snapshotHistoryForUndo();
+    const count = historyList.length;
     historyList = [];
     selectedIdsSet.clear();
     safeStorageRemove('wmsMergedHistory');
     filterHistory();
-    showToast('All logs cleared');
+    updateDuplicateAndStickyUI();
+    showToast(`Cleared ${count} log(s)`, () => restoreHistorySnapshot(snap, `Restored ${count} log(s)`));
   });
 }
 
@@ -1036,7 +1538,8 @@ function exportCSV() {
 
 /* === SECTION: UNIVERSAL PRINT ENGINE === */
 function buildDynamicPrintCSS(geom) {
-  const qrMm = Number(Math.min(geom.h * 0.70, geom.w * 0.20).toFixed(2));
+  const isSingle = geom.layout === 'single';
+  const qrMm = Number(Math.min(geom.h * 0.70, geom.w * (isSingle ? 0.28 : 0.20)).toFixed(2));
   const padX = Number(Math.max(2, geom.w * 0.038).toFixed(2));
   const barH = Number(Math.max(1.2, geom.h * 0.065).toFixed(2));
   const borderCSS = geom.cutLines ? '0.35mm solid #888888' : 'none';
@@ -1054,13 +1557,16 @@ function buildDynamicPrintCSS(geom) {
       }
     `;
   } else {
+    const pageToken = geom.paper === 'letter' ? 'letter' : 'A4';
+    const usableW = Number((geom.pageW - 20).toFixed(1));
     layoutCSS = `
-      @page { size: A4 portrait; margin: 10mm; }
+      @page { size: ${pageToken} portrait; margin: ${geom.topMarginMm}mm 10mm 8mm 10mm; }
       @media print {
-        html, body, #print-area { width: 190mm !important; }
+        html, body, #print-area { width: ${usableW}mm !important; }
         #label-grid {
           display: grid !important;
-          width: 190mm !important;
+          width: ${usableW}mm !important;
+          margin-left: ${geom.leftOffsetMm}mm !important;
           grid-template-columns: repeat(${geom.cols}, ${geom.w}mm) !important;
           column-gap: ${geom.colGap}mm !important;
           row-gap: ${geom.rowGap}mm !important;
@@ -1094,42 +1600,54 @@ function buildDynamicPrintCSS(geom) {
 }
 
 function buildStickersHTML(codes, geom) {
+  const isSingle = geom.layout === 'single';
   const expanded = [];
   codes.forEach(code => {
     for (let c = 0; c < geom.copies; c++) expanded.push(code);
   });
 
-  return expanded.map(code => {
-    const dataUrl = OfflineQR.toDataURL(code, 320, 2);
+  const spacerCount = geom.mode === 'a4' ? geom.skipSlots : 0;
+  const spacersHTML = spacerCount > 0
+    ? new Array(spacerCount).fill('<div class="print-sticker print-spacer" aria-hidden="true"></div>').join('')
+    : '';
+
+  const cardsHTML = expanded.map(code => {
+    const dataUrl = OfflineQR.toDataURL(code, 320, 2, geom.ecLevel);
     const safeCode = escapeHtml(code);
     const textSvg = buildFittedTextSVG(code, geom);
     const barHtml = geom.levelColor
       ? `<div class="print-level-top" style="background:${getLevelColor(code)} !important;"></div>
          <div class="print-level-bottom" style="background:${getLevelColor(code)} !important;"></div>`
       : '';
+    const rightQrHtml = isSingle ? '' : `<div class="print-qr"><img src="${dataUrl}" alt="QR ${safeCode}"></div>`;
     return `
       <div class="print-sticker">
         ${barHtml}
         <div class="print-qr"><img src="${dataUrl}" alt="QR ${safeCode}"></div>
         <div class="print-code-text">${textSvg}</div>
-        <div class="print-qr"><img src="${dataUrl}" alt="QR ${safeCode}"></div>
+        ${rightQrHtml}
       </div>
     `;
   }).join('');
+
+  return spacersHTML + cardsHTML;
 }
 
 function buildStandalonePrintSheetHTML(codes, geom) {
-  const qrMm = Number(Math.min(geom.h * 0.70, geom.w * 0.20).toFixed(2));
+  const isSingle = geom.layout === 'single';
+  const qrMm = Number(Math.min(geom.h * 0.70, geom.w * (isSingle ? 0.28 : 0.20)).toFixed(2));
   const padX = Number(Math.max(2, geom.w * 0.038).toFixed(2));
   const barH = Number(Math.max(1.2, geom.h * 0.065).toFixed(2));
   const borderCSS = geom.cutLines ? '0.35mm solid #888888' : 'none';
   const radiusCSS = geom.mode === 'thermal' ? '0mm' : '2mm';
   const stickersHTML = buildStickersHTML(codes, geom);
   const totalCount = codes.length * geom.copies;
+  const usableW = Number((geom.pageW - 20).toFixed(1));
+  const paperLabel = geom.paper === 'letter' ? 'US Letter' : 'A4';
 
   const gridScreenCSS = geom.mode === 'thermal'
     ? `display: flex; flex-direction: column; align-items: center; gap: 6mm;`
-    : `display: grid; width: 190mm; margin: 0 auto; grid-template-columns: repeat(${geom.cols}, ${geom.w}mm); column-gap: ${geom.colGap}mm; row-gap: ${geom.rowGap}mm; justify-content: center;`;
+    : `display: grid; width: ${usableW}mm; margin: 0 auto; grid-template-columns: repeat(${geom.cols}, ${geom.w}mm); column-gap: ${geom.colGap}mm; row-gap: ${geom.rowGap}mm; justify-content: center;`;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -1187,6 +1705,10 @@ function buildStandalonePrintSheetHTML(codes, geom) {
       break-inside: avoid;
       page-break-inside: avoid;
     }
+    .print-sticker.print-spacer {
+      border: 0.35mm dashed #cbd5e1;
+      background: #f8fafc;
+    }
     .print-level-top, .print-level-bottom { position: absolute; left: 0; right: 0; height: ${barH}mm; }
     .print-level-top { top: 0; }
     .print-level-bottom { bottom: 0; }
@@ -1208,12 +1730,13 @@ function buildStandalonePrintSheetHTML(codes, geom) {
       body { background: #ffffff !important; padding: 0 !important; }
       .toolbar { display: none !important; }
       .sheet-preview { padding: 0 !important; box-shadow: none !important; margin: 0 !important; width: auto !important; }
+      .print-sticker.print-spacer { visibility: hidden !important; border-color: transparent !important; background: transparent !important; }
     }
   </style>
 </head>
 <body>
   <div class="toolbar">
-    <div class="toolbar-info">🖨️ ${totalCount} Label${totalCount === 1 ? '' : 's'} Ready (${geom.mode === 'thermal' ? `Thermal ${geom.w}×${geom.h}mm` : `A4 Grid · ${geom.w}×${geom.h}mm`})</div>
+    <div class="toolbar-info">🖨️ ${totalCount} Label${totalCount === 1 ? '' : 's'} Ready (${geom.mode === 'thermal' ? `Thermal ${geom.w}×${geom.h}mm` : `${paperLabel} Grid · ${geom.w}×${geom.h}mm${geom.skipSlots ? ` · Skip ${geom.skipSlots}` : ''}`})</div>
     <div class="toolbar-btns">
       <button class="tb-btn tb-print" onclick="window.print()">🖨️ Print Now</button>
       <button class="tb-btn tb-close" onclick="window.close()">Close</button>
@@ -1249,7 +1772,9 @@ function downloadCodesPDF(codes, filenamePrefix = 'wms_labels') {
   try {
     const geom = getActivePrintGeometry();
     const pdfBlob = VectorPDF.buildPDFBlob(codes, geom, LEVEL_PALETTE);
-    const suffix = geom.mode === 'thermal' ? `thermal_${geom.w}x${geom.h}mm` : `A4_${geom.w}x${geom.h}mm`;
+    const suffix = geom.mode === 'thermal'
+      ? `thermal_${geom.w}x${geom.h}mm`
+      : `${geom.paper.toUpperCase()}_${geom.w}x${geom.h}mm`;
     downloadBlob(pdfBlob, `${filenamePrefix}_${suffix}.pdf`);
     showToast(`PDF downloaded (${codes.length * geom.copies} label${codes.length * geom.copies === 1 ? '' : 's'})`);
   } catch (err) {
@@ -1356,9 +1881,18 @@ function restorePrintPrefsUI() {
   document.getElementById('custom-cols').value = printPrefs.customCols;
   document.getElementById('custom-gap').value = printPrefs.customGap;
   document.getElementById('custom-size-meta').textContent = `${printPrefs.customW}×${printPrefs.customH}mm`;
+
+  document.getElementById('calib-paper').value = printPrefs.paper === 'letter' ? 'letter' : 'a4';
+  document.getElementById('calib-skip-slots').value = String(printPrefs.skipSlots || 0);
+  document.getElementById('calib-top-mm').value = String(printPrefs.topMarginMm ?? 10);
+  document.getElementById('calib-left-mm').value = String(printPrefs.leftOffsetMm || 0);
+
   document.getElementById('opt-cut-lines').checked = !!printPrefs.cutLines;
   document.getElementById('opt-level-color').checked = !!printPrefs.levelColor;
   document.getElementById('opt-copies').value = String(printPrefs.copies || 1);
+  document.getElementById('opt-ec-level').value = printPrefs.ecLevel === 'H' ? 'H' : 'M';
+  document.getElementById('opt-layout').value = printPrefs.layout === 'single' ? 'single' : 'dual';
+
   setPrintMode(printPrefs.mode || 'a4');
 }
 
@@ -1379,12 +1913,14 @@ async function initApp() {
 
   rebuildOptionArrays();
   renderAllBuilderButtons();
+  renderProfilesDropdown();
   restorePrintPrefsUI();
   initBulkDropdowns();
   document.getElementById('builder-input').value = getCurrentLocationCode();
   updateLabel();
   updatePastePreview();
   filterHistory();
+  setupMobileStickyObserver();
 
   if ('serviceWorker' in navigator && location.protocol === 'https:' && !isEmbeddedInIframe()) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
