@@ -1,5 +1,5 @@
 /* =====================================================================
-   WMS LOCKED ENGINES (Offline QR + Text Fitter + Vector PDF)
+   WMS LOCKED ENGINES v2.2 (Offline QR M+H + Text Fitter + Vector PDF)
    Exposes: window.WMSEngines
    ===================================================================== */
 window.WMSEngines = (() => {
@@ -27,7 +27,7 @@ window.WMSEngines = (() => {
   }
 
   /* -------------------------------------------------------------------
-     1. PURE-JS OFFLINE QR ENGINE (ISO/IEC 18004 Model 2, Level M, V1–V10)
+     1. PURE-JS OFFLINE QR ENGINE (ISO/IEC 18004 Model 2, Level M & H, V1–V10)
      ------------------------------------------------------------------- */
   const OfflineQR = (() => {
     const GF_EXP = new Uint8Array(512);
@@ -41,19 +41,34 @@ window.WMSEngines = (() => {
     }
     for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
 
-    const EC_M_SPECS = [
-      null,
-      { totalData: 16,  ecPerBlock: 10, blocks: [[1, 16]] },
-      { totalData: 28,  ecPerBlock: 16, blocks: [[1, 28]] },
-      { totalData: 44,  ecPerBlock: 26, blocks: [[1, 44]] },
-      { totalData: 64,  ecPerBlock: 18, blocks: [[2, 32]] },
-      { totalData: 86,  ecPerBlock: 24, blocks: [[2, 43]] },
-      { totalData: 108, ecPerBlock: 16, blocks: [[4, 27]] },
-      { totalData: 124, ecPerBlock: 18, blocks: [[4, 31]] },
-      { totalData: 154, ecPerBlock: 22, blocks: [[2, 38], [2, 39]] },
-      { totalData: 182, ecPerBlock: 22, blocks: [[3, 36], [2, 37]] },
-      { totalData: 216, ecPerBlock: 26, blocks: [[4, 43], [1, 44]] }
-    ];
+    const EC_SPECS = {
+      M: [
+        null,
+        { totalData: 16,  ecPerBlock: 10, blocks: [[1, 16]] },
+        { totalData: 28,  ecPerBlock: 16, blocks: [[1, 28]] },
+        { totalData: 44,  ecPerBlock: 26, blocks: [[1, 44]] },
+        { totalData: 64,  ecPerBlock: 18, blocks: [[2, 32]] },
+        { totalData: 86,  ecPerBlock: 24, blocks: [[2, 43]] },
+        { totalData: 108, ecPerBlock: 16, blocks: [[4, 27]] },
+        { totalData: 124, ecPerBlock: 18, blocks: [[4, 31]] },
+        { totalData: 154, ecPerBlock: 22, blocks: [[2, 38], [2, 39]] },
+        { totalData: 182, ecPerBlock: 22, blocks: [[3, 36], [2, 37]] },
+        { totalData: 216, ecPerBlock: 26, blocks: [[4, 43], [1, 44]] }
+      ],
+      H: [
+        null,
+        { totalData: 9,   ecPerBlock: 17, blocks: [[1, 9]] },
+        { totalData: 16,  ecPerBlock: 28, blocks: [[1, 16]] },
+        { totalData: 26,  ecPerBlock: 22, blocks: [[2, 13]] },
+        { totalData: 36,  ecPerBlock: 16, blocks: [[4, 9]] },
+        { totalData: 46,  ecPerBlock: 22, blocks: [[2, 11], [2, 12]] },
+        { totalData: 60,  ecPerBlock: 28, blocks: [[4, 15]] },
+        { totalData: 66,  ecPerBlock: 26, blocks: [[4, 13], [1, 14]] },
+        { totalData: 86,  ecPerBlock: 26, blocks: [[4, 14], [2, 15]] },
+        { totalData: 100, ecPerBlock: 24, blocks: [[4, 12], [4, 13]] },
+        { totalData: 122, ecPerBlock: 28, blocks: [[6, 15], [2, 16]] }
+      ]
+    };
 
     const ALIGN_POS = [
       null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
@@ -102,16 +117,20 @@ window.WMSEngines = (() => {
       return bytes;
     }
 
-    function buildCodewords(bytes) {
+    function buildCodewords(bytes, ecLevel) {
+      const level = ecLevel === 'H' ? 'H' : 'M';
+      const table = EC_SPECS[level];
+      const maxBytes = level === 'H' ? 119 : 213;
+
       let version = 1;
       for (; version <= 10; version++) {
         const countBits = version <= 9 ? 8 : 16;
-        const capBytes = Math.floor((EC_M_SPECS[version].totalData * 8 - 4 - countBits) / 8);
+        const capBytes = Math.floor((table[version].totalData * 8 - 4 - countBits) / 8);
         if (bytes.length <= capBytes) break;
       }
-      if (version > 10) { version = 10; bytes = bytes.slice(0, 213); }
+      if (version > 10) { version = 10; bytes = bytes.slice(0, maxBytes); }
 
-      const spec = EC_M_SPECS[version];
+      const spec = table[version];
       const bits = [];
       const pushBits = (val, len) => {
         for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
@@ -160,8 +179,10 @@ window.WMSEngines = (() => {
       return { version, codewords: interleaved };
     }
 
-    function computeFormatBits(mask) {
-      const data = (0 << 3) | mask;
+    function computeFormatBits(ecLevel, mask) {
+      // ISO/IEC 18004 EC indicator: M = 00 (0), H = 10 (2)
+      const ecIndicator = ecLevel === 'H' ? 2 : 0;
+      const data = (ecIndicator << 3) | mask;
       let rem = data << 10;
       for (let i = 14; i >= 10; i--) if ((rem >> i) & 1) rem ^= (0x537 << (i - 10));
       return ((data << 10) | rem) ^ 0x5412;
@@ -241,12 +262,13 @@ window.WMSEngines = (() => {
     }
 
     const matrixCache = new Map();
-    function generateMatrix(text) {
-      const key = String(text || ' ');
+    function generateMatrix(text, ecLevel = 'M') {
+      const level = ecLevel === 'H' ? 'H' : 'M';
+      const key = `${level}|${String(text || ' ')}`;
       if (matrixCache.has(key)) return matrixCache.get(key);
 
-      const bytes = encodeUTF8(key);
-      const { version, codewords } = buildCodewords(bytes);
+      const bytes = encodeUTF8(String(text || ' '));
+      const { version, codewords } = buildCodewords(bytes, level);
       const size = version * 4 + 17;
 
       const base = Array.from({ length: size }, () => new Uint8Array(size));
@@ -357,7 +379,7 @@ window.WMSEngines = (() => {
             if (!isFunc[r][c] && maskBit(mask, r, c)) candidate[r][c] ^= 1;
           }
         }
-        writeFormat(candidate, computeFormatBits(mask));
+        writeFormat(candidate, computeFormatBits(level, mask));
         const pen = evaluatePenalty(candidate, size);
         if (pen < bestPenalty) { bestPenalty = pen; bestGrid = candidate; }
       }
@@ -369,11 +391,12 @@ window.WMSEngines = (() => {
     }
 
     const dataUrlCache = new Map();
-    function toDataURL(text, pixelSize = 320, quietModules = 2) {
-      const key = `${text}|${pixelSize}|${quietModules}`;
+    function toDataURL(text, pixelSize = 320, quietModules = 2, ecLevel = 'M') {
+      const level = ecLevel === 'H' ? 'H' : 'M';
+      const key = `${level}|${text}|${pixelSize}|${quietModules}`;
       if (dataUrlCache.has(key)) return dataUrlCache.get(key);
 
-      const { size, modules } = generateMatrix(text);
+      const { size, modules } = generateMatrix(text, level);
       const totalModules = size + quietModules * 2;
       const scale = Math.max(2, Math.floor(pixelSize / totalModules));
       const dim = totalModules * scale;
@@ -408,7 +431,7 @@ window.WMSEngines = (() => {
      ------------------------------------------------------------------- */
   let _textMeasureCtx = null;
 
-  function computeFittedTextSpec(code, slotW, slotH, sidePad) {
+  function computeFittedTextSpec(code, slotW, slotH, sidePad, heightRatio = 0.48) {
     if (!_textMeasureCtx) {
       const c = document.createElement('canvas');
       _textMeasureCtx = c.getContext('2d');
@@ -423,16 +446,19 @@ window.WMSEngines = (() => {
     const usableW = Math.max(10, slotW - sidePad * 2);
 
     const maxFontByWidth = usableW / (textWidthRatio * scaleX);
-    const maxFontByHeight = (slotH * 0.48) / 0.72;
+    const maxFontByHeight = (slotH * heightRatio) / 0.72;
     const fontSize = Math.max(6, Math.min(maxFontByWidth, maxFontByHeight));
 
     return { fontSize, scaleX };
   }
 
   function buildFittedTextSVG(code, geom) {
-    const qrMm = Math.min(geom.h * 0.70, geom.w * 0.20);
+    const isSingle = geom.layout === 'single';
+    const qrMm = Math.min(geom.h * 0.70, geom.w * (isSingle ? 0.28 : 0.20));
     const padXMm = Math.max(2, geom.w * 0.038);
-    const slotWMm = Math.max(12, geom.w - padXMm * 2 - qrMm * 2 - 0.8);
+    const slotWMm = isSingle
+      ? Math.max(12, geom.w - padXMm * 2 - qrMm - 1.2)
+      : Math.max(12, geom.w - padXMm * 2 - qrMm * 2 - 0.8);
     const sidePadMm = Math.max(1.8, Math.min(3.5, slotWMm * 0.045));
 
     const vbW = Number((slotWMm * 10).toFixed(1));
@@ -440,7 +466,7 @@ window.WMSEngines = (() => {
     const cx = Number((vbW / 2).toFixed(1));
     const cy = Number((vbH / 2).toFixed(1));
 
-    const { fontSize, scaleX } = computeFittedTextSpec(code, vbW, vbH, sidePadMm * 10);
+    const { fontSize, scaleX } = computeFittedTextSpec(code, vbW, vbH, sidePadMm * 10, isSingle ? 0.54 : 0.48);
     const safeCode = escapeHtml(code);
 
     return `<svg viewBox="0 0 ${vbW} ${vbH}" preserveAspectRatio="xMidYMid meet" aria-label="${safeCode}">` +
@@ -451,7 +477,7 @@ window.WMSEngines = (() => {
   }
 
   /* -------------------------------------------------------------------
-     3. PURE-JS VECTOR PDF GENERATOR (Exact Millimeters)
+     3. PURE-JS VECTOR PDF GENERATOR (A4/Letter, Offsets, Skip Slots, M/H, Single/Dual)
      ------------------------------------------------------------------- */
   const VectorPDF = (() => {
     const MM_TO_PT = 72 / 25.4;
@@ -501,6 +527,7 @@ window.WMSEngines = (() => {
       const wPt = geom.w * MM_TO_PT;
       const hPt = geom.h * MM_TO_PT;
       const yBottomPt = (pageHMm - yTopMm - geom.h) * MM_TO_PT;
+      const isSingle = geom.layout === 'single';
 
       if (geom.levelColor) {
         const barHMm = Math.max(1.2, geom.h * 0.065);
@@ -511,13 +538,13 @@ window.WMSEngines = (() => {
         cmds.push(`${fmt(xPt)} ${fmt(yBottomPt)} ${fmt(wPt)} ${fmt(barHPt)} re f`);
       }
 
-      const qrMm = Math.min(geom.h * 0.70, geom.w * 0.20);
+      const qrMm = Math.min(geom.h * 0.70, geom.w * (isSingle ? 0.28 : 0.20));
       const padXMm = Math.max(2, geom.w * 0.038);
       const qrPt = qrMm * MM_TO_PT;
       const padXPt = padXMm * MM_TO_PT;
       const padYPt = (hPt - qrPt) / 2;
 
-      const { size, modules } = OfflineQR.generateMatrix(code);
+      const { size, modules } = OfflineQR.generateMatrix(code, geom.ecLevel || 'M');
       const quiet = 1;
       const modPt = qrPt / (size + quiet * 2);
       const drawMod = modPt + 0.03;
@@ -538,19 +565,24 @@ window.WMSEngines = (() => {
       };
 
       drawQR(xPt + padXPt);
-      drawQR(xPt + wPt - padXPt - qrPt);
+      if (!isSingle) {
+        drawQR(xPt + wPt - padXPt - qrPt);
+      }
 
       const tz = 52;
-      const availTextPt = Math.max(20, wPt - padXPt * 2 - qrPt * 2 - 5 * MM_TO_PT);
+      const textAreaLeftPt = xPt + padXPt + qrPt;
+      const textAreaRightPt = isSingle ? (xPt + wPt - padXPt) : (xPt + wPt - padXPt - qrPt);
+      const textAreaWidthPt = Math.max(20, textAreaRightPt - textAreaLeftPt);
+      const availTextPt = Math.max(18, textAreaWidthPt - 4.8 * MM_TO_PT);
       const cleanRaw = String(code || '').replace(/[^\x20-\x7E]/g, '?');
       const textUnits = Math.max(1000, measureTextUnits(cleanRaw));
 
       const maxFontByWidth = (availTextPt * 1000) / (textUnits * (tz / 100));
-      const maxFontByHeight = (hPt * 0.56) / 0.718;
+      const maxFontByHeight = (hPt * (isSingle ? 0.60 : 0.56)) / 0.718;
       const fontPt = Math.max(7, Math.min(maxFontByWidth, maxFontByHeight));
 
       const renderedW = (textUnits * fontPt / 1000) * (tz / 100);
-      const textX = xPt + (wPt - renderedW) / 2;
+      const textX = textAreaLeftPt + (textAreaWidthPt - renderedW) / 2;
       const textY = yBottomPt + (hPt - 0.718 * fontPt) / 2;
 
       cmds.push('0 0 0 rg');
@@ -580,24 +612,29 @@ window.WMSEngines = (() => {
           pageStreams.push(drawStickerCommands(code, 0, 0, pageHMm, geom, levelPalette));
         });
       } else {
-        pageWMm = 210;
-        pageHMm = 297;
-        const marginMm = 10;
-        const usableHMm = pageHMm - marginMm * 2;
+        pageWMm = geom.pageW || 210;
+        pageHMm = geom.pageH || 297;
+        const topMarginMm = Math.max(0, Math.min(50, Number(geom.topMarginMm ?? 10)));
+        const leftOffsetMm = Number(geom.leftOffsetMm || 0);
+        const usableHMm = Math.max(geom.h, pageHMm - topMarginMm - 8);
         const cols = geom.cols;
         const rows = Math.max(1, Math.floor((usableHMm + geom.rowGap) / (geom.h + geom.rowGap)));
         const perPage = cols * rows;
         const totalGridW = cols * geom.w + (cols - 1) * geom.colGap;
-        const startXMm = (pageWMm - totalGridW) / 2;
+        const startXMm = (pageWMm - totalGridW) / 2 + leftOffsetMm;
 
-        for (let i = 0; i < expanded.length; i += perPage) {
-          const chunk = expanded.slice(i, i + perPage);
+        const skip = Math.max(0, Math.min(perPage - 1, Math.floor(Number(geom.skipSlots) || 0)));
+        const padded = new Array(skip).fill(null).concat(expanded);
+
+        for (let i = 0; i < padded.length; i += perPage) {
+          const chunk = padded.slice(i, i + perPage);
           const pageCmds = [];
           chunk.forEach((code, idx) => {
+            if (code === null) return;
             const col = idx % cols;
             const row = Math.floor(idx / cols);
             const xMm = startXMm + col * (geom.w + geom.colGap);
-            const yTopMm = marginMm + row * (geom.h + geom.rowGap);
+            const yTopMm = topMarginMm + row * (geom.h + geom.rowGap);
             pageCmds.push(drawStickerCommands(code, xMm, yTopMm, pageHMm, geom, levelPalette));
           });
           pageStreams.push(pageCmds.join('\n'));
